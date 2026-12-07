@@ -1,0 +1,49 @@
+name: Android app builds
+
+# Builds the Android app for every pull request that could change it, signed
+# with a throwaway key, so a broken Android build shows up before release.
+on:
+  pull_request:
+    paths:
+      - 'android/**'
+      - 'public/**'
+      - 'assets/**'
+      - 'scripts/build-android.js'
+      - '.github/workflows/android-check.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install the Android build tools
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+
+      - name: Build the Android app
+        env:
+          VYRO_KEYSTORE: ${{ runner.temp }}/throwaway.keystore
+          VYRO_KEYSTORE_PASS: throwaway-check-only
+        run: node scripts/build-android.js
+
+      - name: Keep the test build for a few days
+        uses: actions/upload-artifact@v4
+        with:
+          name: vyro-android-test-build
+          path: dist/VYRO.apk
+          retention-days: 5

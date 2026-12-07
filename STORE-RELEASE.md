@@ -52,6 +52,24 @@ The old signing password (`vyroapp123`) was written in the code, and the code is
 
 Note: people who installed the old APK have to uninstall it once before installing the new one, because the key changed.
 
+### Let GitHub build the Android app for each release
+
+Once GitHub has your signing key, every release gets the Android app as well as
+the Windows one, so phones can download updates straight from the Releases page.
+You only do this once, on your PC:
+
+1. In PowerShell, in the VYRO folder, copy your key as text:
+   ```
+   [Convert]::ToBase64String([IO.File]::ReadAllBytes("android\vyro-release.keystore")) | Set-Clipboard
+   ```
+2. On GitHub, open the repo's **Settings → Secrets and variables → Actions → New repository secret**.
+3. Name it `VYRO_KEYSTORE_BASE64` and paste.
+4. Add a second secret, `VYRO_KEYSTORE_PASS`, with the key's password (still `vyroapp123`
+   if you never changed it).
+
+GitHub keeps secrets hidden, even from people who can see the code. Without them,
+releases carry on as before, with no Android app attached.
+
 ## 3. Turn on VYRO+ card payments
 
 Stripe sells VYRO+ for you using **Managed Payments**: Stripe is the seller, so it charges and pays the right VAT in every country, sends receipts, and deals with refunds and disputes. Card details never touch your server. Subscribers cancel any time from the "Manage or cancel" button or at link.com. Their bank statement shows `LINK.COM*` and your statement name.

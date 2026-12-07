@@ -59,10 +59,25 @@ restarts or goes to sleep.
    filled in for you.
 3. Put the `https://….onrender.com` address in `public/js/config.js` and release a new version.
 
-On the free plan the server sleeps after 15 minutes with nobody on it, and the first
-person back waits up to a minute while it wakes (the app says so). The log shows
-`Backups on:` when the backup is working; `WARNING: backups are off` means a
-`BACKUP_` setting is missing.
+Render's free plan puts a server to sleep after 15 minutes with nobody on it. To stop
+that, the server visits its own address every 10 minutes, so it stays awake. One
+server running all month uses about 744 of Render's 750 free hours a month, so don't
+run a second free service on the same Render account. Set `VYRO_KEEP_AWAKE=off` to
+let it sleep again. If it does sleep, the first person back waits up to a minute and
+the app says "Waking up VYRO online".
+
+The log shows `Backups on:` when the backup is working; `WARNING: backups are off`
+means a `BACKUP_` setting is missing. `https://….onrender.com/api/health` also shows
+`"backups": true` when all four are set.
+
+**Live video on mobile data.** Two phones on mobile data often can't send video
+straight to each other, so Live needs a relay (a TURN server) to work out and about.
+The cheapest is Cloudflare's, free for the first 1,000 GB a month: in the Cloudflare
+dashboard go to *Realtime → TURN Server*, create a TURN key, and add its
+**Turn Token ID** and **API Token** on Render (*Environment*) as
+`CLOUDFLARE_TURN_KEY_ID` and `CLOUDFLARE_TURN_API_TOKEN`. Any other TURN service
+works too, with `TURN_URLS`, `TURN_USERNAME` and `TURN_CREDENTIAL`. Without a relay,
+Live still works on most Wi-Fi.
 
 How it runs: `Dockerfile` → `deploy/start.sh` → Litestream (`deploy/litestream.yml`)
 restores the database from the bucket if the server's disk is empty, then runs

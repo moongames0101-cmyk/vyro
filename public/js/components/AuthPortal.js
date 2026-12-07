@@ -219,6 +219,9 @@ function wireApkConnectHandlers(container, onSignedIn) {
 function handleServerConnectionError(err, showErr, rootContainer, onSignedIn) {
   const msg = err?.message || 'Could not reach VYRO server.';
   showErr(msg);
+  // On VYRO online, a failed request means no signal or a slow network, not a wrong
+  // server, so don't push someone on mobile data towards scanning Wi-Fi for a PC.
+  if (isUsingDefaultServer() && err?.code !== 'NO_SERVER_CONFIGURED' && err?.status !== 404) return false;
   if (isApkMode() && (err?.code === 'NO_SERVER_CONFIGURED' || err?.code === 'SERVER_UNREACHABLE' || err?.status === 404)) {
     apkConnectUi.expanded = true;
     apkConnectUi.error = msg;
@@ -565,6 +568,8 @@ function renderLoginArea(area, root, onSignedIn) {
     try {
       const res = await api('/api/auth/login', {
         method: 'POST',
+        retryWhenWaking: true,
+        onWaking: () => { btn.textContent = 'Waking up VYRO online…'; },
         body: {
           identifier: area.querySelector('#login-id').value.trim(),
           password: pwInput.value,
@@ -1044,6 +1049,8 @@ function renderSignupArea(area, root, onSignedIn) {
     try {
       const res = await api('/api/auth/signup', {
         method: 'POST',
+        retryWhenWaking: true,
+        onWaking: () => { btn.textContent = 'Waking up VYRO online…'; },
         body: {
           email: signupDraft.email,
           username: signupDraft.username,

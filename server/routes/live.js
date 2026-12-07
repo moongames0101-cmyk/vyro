@@ -1,6 +1,7 @@
 // VYRO Live: hosting is for verified-by-birthday adults (18+) only.
 // Anyone under 18 who is found going live is banned from going live permanently.
 // Also holds reports and the small admin API used to review them.
+const { getIceServers } = require('../rtc');
 const { readJsonBody, sendJson, publicUser, ageFromBirthday, rateLimit } = require('../auth');
 const { uid } = require('../db');
 const { grantPlusGift } = require('./plus');
@@ -112,6 +113,11 @@ async function handleLiveRoutes({ req, res, pathname, db, authUser, wsHub }) {
   const isAdmin = pathname.startsWith('/api/admin');
   if (!isLive && !isReport && !isAdmin) return false;
   if (!authUser) return sendJson(res, 401, { error: 'Authentication required.' });
+
+  // Where Live video can relay through when phones can't reach each other directly.
+  if (pathname === '/api/live/rtc-config' && req.method === 'GET') {
+    return sendJson(res, 200, { iceServers: await getIceServers() });
+  }
 
   if (pathname === '/api/live' && req.method === 'GET') {
     const rows = db.prepare('SELECT * FROM lives WHERE ended_at = 0 ORDER BY started_at DESC LIMIT 100').all();

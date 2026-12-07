@@ -41,7 +41,9 @@ function compareSemver(a, b) {
 async function handleSystemRoutes({ req, res, pathname, port, configPath, rootDir }) {
   if (pathname === '/api/health' && req.method === 'GET') {
     const cfg = loadConfig(configPath);
-    return sendJson(res, 200, { ok: true, appName: cfg.appName || 'VYRO', version: cfg.version || '1.0.0', uptimeSec: Math.floor(process.uptime()) });
+    // Whether backups are on, so it's easy to check the online server is set up safely.
+    const backups = ['BACKUP_BUCKET', 'BACKUP_ENDPOINT', 'BACKUP_KEY_ID', 'BACKUP_APP_KEY'].every((k) => !!process.env[k]);
+    return sendJson(res, 200, { ok: true, appName: cfg.appName || 'VYRO', version: cfg.version || '1.0.0', uptimeSec: Math.floor(process.uptime()), backups });
   }
 
   if (pathname === '/api/network-info' && req.method === 'GET') {

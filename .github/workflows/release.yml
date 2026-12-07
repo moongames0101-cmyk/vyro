@@ -105,3 +105,73 @@ jobs:
           else
             gh release create "$tag" "${files[@]}" --target "$GITHUB_SHA" --title "${tag#v}" --notes "VYRO ${tag#v}"
           fi
+
+  # The Android app, signed with your own key so it updates over the copy people
+  # already have. Needs two repository secrets (Settings > Secrets and variables >
+  # Actions), see STORE-RELEASE.md:
+  #   VYRO_KEYSTORE_BASE64  your android/vyro-release.keystore, base64-encoded
+  #   VYRO_KEYSTORE_PASS    its password
+  # Without them the release still happens, just without the Android app.
+  build-android:
+    needs: [check-version, build-windows]
+    if: needs.check-version.outputs.release == 'true'
+    concurrency:
+      group: release-${{ needs.check-version.outputs.tag }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check the signing key is set up
+        id: key
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.VYRO_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.VYRO_KEYSTORE_PASS }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASS" ]; then
+            echo "::warning::No Android app in this release: add the VYRO_KEYSTORE_BASE64 and VYRO_KEYSTORE_PASS secrets (see STORE-RELEASE.md)."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/vyro-release.keystore"
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        if: steps.key.outputs.ok == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Setup Java
+        if: steps.key.outputs.ok == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install the Android build tools
+        if: steps.key.outputs.ok == 'true'
+        shell: bash
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+
+      - name: Build and sign the Android app
+        if: steps.key.outputs.ok == 'true'
+        shell: bash
+        env:
+          VYRO_KEYSTORE: ${{ runner.temp }}/vyro-release.keystore
+          VYRO_KEYSTORE_PASS: ${{ secrets.VYRO_KEYSTORE_PASS }}
+        run: node scripts/build-android.js
+
+      - name: Add the Android app to the release
+        if: steps.key.outputs.ok == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${{ needs.check-version.outputs.tag }}"
+          gh release upload "$tag" "dist/VYRO-${tag#v}.apk" --clobber
+          rm -f "$RUNNER_TEMP/vyro-release.keystore"

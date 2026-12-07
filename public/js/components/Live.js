@@ -7,7 +7,20 @@ import { loadAgeModels, runAgeScan, spotCheck } from '../ageCheck.js';
 import { renderNameHtml } from '../plus.js';
 import { escapeHtml, onWsEvent, setState, state, toast } from '../state.js';
 
-const ICE = { iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }] };
+// Direct connections first; the server adds a relay (TURN) when one is set up, so
+// Live also works between phones on mobile data. Fetched once per session.
+let ICE = { iceServers: [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }] };
+let iceLoaded = null;
+function loadIce() {
+  if (!iceLoaded) {
+    iceLoaded = api('/api/live/rtc-config')
+      .then((cfg) => {
+        if (Array.isArray(cfg.iceServers) && cfg.iceServers.length) ICE = { iceServers: cfg.iceServers };
+      })
+      .catch(() => { iceLoaded = null; });
+  }
+  return iceLoaded;
+}
 const REPORT_REASONS = [
   ['underage_live', 'The host looks under 18'],
   ['inappropriate', 'Sexual or graphic content'],
@@ -53,6 +66,7 @@ export function openLiveHub(c) {
     document.body.appendChild(root);
   }
   if (!unsub) unsub = onWsEvent(handleWs);
+  loadIce();
   if (!currentLive) view = 'list';
   render();
   if (view === 'list') refreshList();
@@ -570,6 +584,7 @@ async function watch(liveId) {
   remoteStream = null;
   view = 'watch';
   render();
+  await loadIce();
   send('live:join', { liveId });
 }
 
@@ -594,6 +609,7 @@ async function flushIce(otherId, pc) {
 }
 
 async function hostAddViewer(viewerId) {
+  await loadIce();
   if (!localStream || !currentLive) return;
   peers.get(viewerId)?.close();
   const pc = newPeer(viewerId);
