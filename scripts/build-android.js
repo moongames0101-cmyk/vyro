@@ -50,6 +50,12 @@ function computeVersionCode(versionStr) {
   return (parts[0] || 0) * 10000 + (parts[1] || 0) * 100 + (parts[2] || 0);
 }
 
+// Inner classes are named like Outer$Inner.class. Linux shells would treat $Inner
+// as a variable inside double quotes, so quote with single quotes there.
+function shellQuote(p) {
+  return isWin ? `"${p}"` : `'${String(p).replace(/'/g, `'\\''`)}'`;
+}
+
 function run(cmd, cwd = rootDir) {
   console.log(`> ${cmd}`);
   execSync(cmd, { cwd, stdio: 'inherit' });
@@ -130,7 +136,7 @@ async function main() {
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) collectClasses(full);
-      else if (ent.name.endsWith('.class')) classFiles.push(`"${full}"`);
+      else if (ent.name.endsWith('.class')) classFiles.push(shellQuote(full));
     }
   }
   collectClasses(classesDir);
