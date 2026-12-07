@@ -79,6 +79,8 @@ async function loadAllData() {
 
 function setupWs() {
   if (wsClient) wsClient.disconnect();
+  everConnected = false;
+  lostConnection = false;
   wsClient = new VyroWsClient(
     (event, data) => {
       emitWsEvent(event, data);
@@ -172,9 +174,41 @@ function setupWs() {
         loadAllData();
       }
     },
-    (connected) => setState({ wsConnected: connected })
+    (connected) => {
+      setState({ wsConnected: connected });
+      // After the connection drops (a tunnel, switching to mobile data), fetch what was missed.
+      if (connected && lostConnection) {
+        lostConnection = false;
+        catchUp();
+      } else if (!connected && everConnected) {
+        lostConnection = true;
+      }
+      if (connected) everConnected = true;
+    }
   );
   wsClient.connect();
+}
+
+let everConnected = false;
+let lostConnection = false;
+let catchingUp = false;
+async function reloadOpenChat() {
+  if (state.viewScope === 'server' && state.activeChannelId) {
+    await loadMessages('channel', state.activeChannelId);
+  } else if (state.activeDmId) {
+    await loadMessages('dm', state.activeDmId);
+  }
+}
+async function catchUp() {
+  if (catchingUp || !state.user) return;
+  catchingUp = true;
+  try {
+    await loadAllData();
+    await reloadOpenChat();
+  } catch {
+  } finally {
+    catchingUp = false;
+  }
 }
 
 async function enterApp(user) {
@@ -189,11 +223,7 @@ async function enterApp(user) {
   setupWs();
   await loadAllData();
   api('/api/updates/check').then((upd) => setState({ updateInfo: upd })).catch(() => {});
-  if (state.viewScope === 'server' && state.activeChannelId) {
-    await loadMessages('channel', state.activeChannelId);
-  } else if (state.activeDmId) {
-    await loadMessages('dm', state.activeDmId);
-  }
+  await reloadOpenChat();
 }
 
 function render() {

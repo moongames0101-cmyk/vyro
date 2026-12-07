@@ -14,6 +14,7 @@ const { handleStoryRoutes } = require('./routes/stories');
 const { handleSystemRoutes } = require('./routes/system');
 const { handlePlusRoutes } = require('./routes/plus');
 const { ensureStripeSetup } = require('./stripe');
+const { startKeepAwake } = require('./keepAwake');
 const { handleLiveRoutes } = require('./routes/live');
 
 const MIME_TYPES = {
@@ -87,6 +88,7 @@ function createVyroServer(options = {}) {
     } catch {}
   }, 5000);
   cleanupInterval.unref();
+  let stopKeepAwake = () => {};
 
   const server = http.createServer(async (req, res) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -202,12 +204,15 @@ function createVyroServer(options = {}) {
           const addr = server.address();
           // With STRIPE_SECRET_KEY set, get VYRO+ payments ready in the background.
           ensureStripeSetup(db);
+          // Online, stop the free server falling asleep between visitors.
+          stopKeepAwake = startKeepAwake();
           resolve({ port: addr.port, host: addr.address, dataDir });
         });
       });
     },
     stop() {
       clearInterval(cleanupInterval);
+      stopKeepAwake();
       return new Promise((resolve) => {
         const closeServer = () => server.close(() => {
           try { db.exec('PRAGMA wal_checkpoint(TRUNCATE);'); } catch {}

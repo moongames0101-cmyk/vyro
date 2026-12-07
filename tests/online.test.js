@@ -168,3 +168,187 @@ test('the backup settings in litestream.yml match what start.sh and render.yaml 
   assert.match(render, /key: VYRO_SECRET\s+generateValue: true/);
   assert.doesNotMatch(render, /disk:/, 'Render free services cannot have a disk');
 });
+
+// ---- Phones out and about: a sleeping server, no signal, and dead connections ----
+
+test('signing in while the online server sleeps waits for it, then goes through', async () => {
+  const calls = [];
+  let loginTries = 0;
+  const fetchImpl = async (url, opts = {}) => {
+    calls.push(`${opts.method || 'GET'} ${url}`);
+    if (url.endsWith('/api/auth/login')) {
+      loginTries += 1;
+      // Render answers for a sleeping server with its own loading page.
+      if (loginTries === 1) return new Response('<html>Application loading</html>', { status: 503, headers: { 'Content-Type': 'text/html' } });
+      return new Response(JSON.stringify({ token: 't', user: { id: 'u1' } }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ ok: true, appName: 'VYRO', version: '1.2.1' }), { headers: { 'Content-Type': 'application/json' } });
+  };
+  const client = await loadClient({ desktop: true, fetchImpl });
+  await client.initApkEnvironment();
+  let toldToWait = false;
+  const res = await client.api('/api/auth/login', { method: 'POST', body: { identifier: 'a', password: 'b' }, onWaking: () => { toldToWait = true; } });
+  assert.equal(res.token, 't');
+  assert.equal(loginTries, 2);
+  assert.deepEqual(calls, [`POST ${ONLINE}/api/auth/login`, `GET ${ONLINE}/api/health`, `POST ${ONLINE}/api/auth/login`]);
+  assert.equal(toldToWait, false, 'it woke quickly, so there was nothing to explain');
+});
+
+test('seen from the Windows app, the loading page is a network error, and sign-in still waits it out', async () => {
+  let loginTries = 0;
+  let healthTries = 0;
+  const fetchImpl = async (url) => {
+    if (url.endsWith('/api/health')) {
+      healthTries += 1;
+      if (healthTries < 2) throw new TypeError('Failed to fetch');
+      return new Response(JSON.stringify({ ok: true, appName: 'VYRO' }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    loginTries += 1;
+    if (loginTries === 1) throw new TypeError('Failed to fetch');
+    return new Response(JSON.stringify({ token: 't' }), { headers: { 'Content-Type': 'application/json' } });
+  };
+  const client = await loadClient({ desktop: true, fetchImpl });
+  await client.initApkEnvironment();
+  const res = await client.api('/api/auth/login', { method: 'POST', body: {}, retryWhenWaking: true });
+  assert.equal(res.token, 't');
+  assert.equal(loginTries, 2);
+});
+
+test('a message that fails to send is never sent again by itself', async () => {
+  let posts = 0;
+  const fetchImpl = async (url, opts = {}) => {
+    if ((opts.method || 'GET') === 'POST') { posts += 1; throw new TypeError('Failed to fetch'); }
+    return new Response(JSON.stringify({ ok: true, appName: 'VYRO' }), { headers: { 'Content-Type': 'application/json' } });
+  };
+  const client = await loadClient({ desktop: true, fetchImpl });
+  await client.initApkEnvironment();
+  await assert.rejects(client.api('/api/messages', { method: 'POST', body: { content: 'hi' } }), /Could not reach VYRO online/);
+  assert.equal(posts, 1);
+});
+
+test('a real error from VYRO is not mistaken for a sleeping server', async () => {
+  let tries = 0;
+  const fetchImpl = async () => {
+    tries += 1;
+    return new Response(JSON.stringify({ error: 'Wrong password.' }), { status: 401, headers: { 'Content-Type': 'application/json' } });
+  };
+  const client = await loadClient({ desktop: true, fetchImpl });
+  await client.initApkEnvironment();
+  await assert.rejects(client.api('/api/auth/login', { method: 'POST', body: {} }), /Wrong password/);
+  assert.equal(tries, 1);
+});
+
+test('with no signal at all, the app says so plainly', async () => {
+  const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', { value: { onLine: false }, configurable: true, writable: true });
+  try {
+    const client = await loadClient({ desktop: true, fetchImpl: async () => { throw new TypeError('fetch failed'); } });
+    await client.initApkEnvironment();
+    await assert.rejects(client.api('/api/servers'), (err) => err.code === 'OFFLINE' && /offline/i.test(err.message));
+  } finally {
+    if (navDesc) Object.defineProperty(globalThis, 'navigator', navDesc);
+    else delete globalThis.navigator;
+  }
+});
+
+// A stand-in for the browser's WebSocket that the test drives by hand.
+class FakeSocket {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSING = 2;
+  static CLOSED = 3;
+  static all = [];
+  constructor(url) {
+    this.url = url;
+    this.readyState = FakeSocket.CONNECTING;
+    this.sent = [];
+    FakeSocket.all.push(this);
+  }
+  open() { this.readyState = FakeSocket.OPEN; this.onopen?.(); }
+  hear(event) { this.onmessage?.({ data: JSON.stringify({ event, data: {} }) }); }
+  send(text) { this.sent.push(JSON.parse(text).event); }
+  close() { if (this.readyState === FakeSocket.CLOSED) return; this.readyState = FakeSocket.CLOSED; this.onclose?.(); }
+}
+
+async function wsHarness(t) {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'], now: 1_000_000 });
+  FakeSocket.all = [];
+  const store = new Map([['vyro_token', 'tok']]);
+  const client = await loadClient({ desktop: true, store });
+  await client.initApkEnvironment();
+  const winListeners = {};
+  const docListeners = {};
+  globalThis.window = { vyroDesktop: { isDesktop: true }, addEventListener: (n, f) => { winListeners[n] = f; }, removeEventListener: () => {} };
+  globalThis.document = { visibilityState: 'visible', addEventListener: (n, f) => { docListeners[n] = f; }, removeEventListener: () => {} };
+  globalThis.WebSocket = FakeSocket;
+  const statuses = [];
+  const ws = new client.VyroWsClient(() => {}, (up) => statuses.push(up));
+  t.after(() => {
+    // The shared clean-up may already have put the real globals back.
+    globalThis.window ??= { removeEventListener: () => {} };
+    globalThis.document ??= { removeEventListener: () => {} };
+    ws.disconnect();
+    delete globalThis.WebSocket;
+    delete globalThis.document;
+  });
+  return { ws, statuses, winListeners, docListeners, tick: (ms) => t.mock.timers.tick(ms) };
+}
+
+test('a connection that has silently died is replaced within a minute', async (t) => {
+  const { ws, statuses, tick } = await wsHarness(t);
+  ws.connect();
+  assert.equal(FakeSocket.all.length, 1);
+  assert.equal(FakeSocket.all[0].url, `${ONLINE.replace('https', 'wss')}/ws?token=tok`);
+  FakeSocket.all[0].open();
+  tick(15000);
+  assert.deepEqual(FakeSocket.all[0].sent, ['ping']);
+  FakeSocket.all[0].hear('pong');
+  // Then nothing comes back, as when a phone swaps Wi-Fi for mobile data.
+  tick(15000);
+  tick(15000);
+  assert.equal(FakeSocket.all.length, 1, 'quiet for 30 seconds is still fine');
+  tick(15000);
+  assert.equal(FakeSocket.all.length, 2, 'quiet for 45 seconds: a new connection was made');
+  assert.deepEqual(statuses, [true, false]);
+  FakeSocket.all[1].open();
+  assert.deepEqual(statuses, [true, false, true]);
+});
+
+test('getting signal back reconnects straight away instead of waiting', async (t) => {
+  const { ws, winListeners, tick } = await wsHarness(t);
+  ws.connect();
+  FakeSocket.all[0].open();
+  FakeSocket.all[0].close();
+  // The retry timer has started counting; coming back online skips the wait.
+  assert.equal(FakeSocket.all.length, 1);
+  winListeners.online();
+  assert.equal(FakeSocket.all.length, 2);
+  tick(10000);
+  assert.equal(FakeSocket.all.length, 2, 'the old retry timer does not open a second connection');
+});
+
+test('coming back to the app checks the connection still answers', async (t) => {
+  const { ws, docListeners, tick } = await wsHarness(t);
+  ws.connect();
+  const first = FakeSocket.all[0];
+  first.open();
+
+  docListeners.visibilitychange();
+  assert.deepEqual(first.sent, ['ping']);
+  first.hear('pong');
+  tick(6000);
+  assert.equal(FakeSocket.all.length, 1, 'it answered, so it is kept');
+
+  docListeners.visibilitychange();
+  tick(6000);
+  assert.equal(FakeSocket.all.length, 2, 'no answer, so it is replaced');
+});
+
+test('a connection that never opens is tried again', async (t) => {
+  const { ws, tick } = await wsHarness(t);
+  ws.connect();
+  tick(15000);
+  assert.equal(FakeSocket.all[0].readyState, FakeSocket.CLOSED);
+  tick(1000);
+  assert.equal(FakeSocket.all.length, 2);
+});

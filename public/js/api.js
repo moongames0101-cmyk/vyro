@@ -300,6 +300,30 @@ export function setToken(token) {
 }
 
 export async function api(path, options = {}) {
+  try {
+    return await apiOnce(path, options);
+  } catch (err) {
+    // Render answers for a sleeping server itself, with a "loading" page. That
+    // request never reached VYRO, so it is safe to wait for it and send it again.
+    // Seen from the Windows app, that page arrives as a plain network error, so
+    // the same goes for those, but only for requests that are safe to repeat:
+    // loading things, and signing in or up (which ask for it).
+    const method = String(options.method || 'GET').toUpperCase();
+    const resendable =
+      err.code === 'SERVER_WAKING' ||
+      (err.code === 'SERVER_UNREACHABLE' && (method === 'GET' || options.retryWhenWaking));
+    const base = getServerUrl();
+    if (!resendable || options.targetUrl || options.noWakeRetry || !base || isLanUrl(base)) throw err;
+    const awake = await wakeServer(options.onWaking, 75000);
+    if (!awake) {
+      err.message = 'VYRO online is taking too long to wake up. Check your internet connection and try again.';
+      throw err;
+    }
+    return apiOnce(path, options);
+  }
+}
+
+async function apiOnce(path, options = {}) {
   const base = options.targetUrl ? normalizeServerUrl(options.targetUrl).url : getServerUrl();
   if (apkMode && !base) {
     const err = new Error('No VYRO server connected yet. Tap Scan Wi-Fi or enter your VYRO server URL first.');
@@ -327,6 +351,12 @@ export async function api(path, options = {}) {
       body: options.body && typeof options.body !== 'string' ? JSON.stringify(options.body) : options.body
     });
   } catch (networkErr) {
+    if (navigator.onLine === false) {
+      const err = new Error("You're offline. Connect to Wi-Fi or mobile data and try again.");
+      err.code = 'OFFLINE';
+      err.cause = networkErr;
+      throw err;
+    }
     const err = new Error(
       !base
         ? 'Network connection failed. Check your server connection.'
@@ -339,6 +369,13 @@ export async function api(path, options = {}) {
     throw err;
   }
 
+  const isJson = (res.headers.get('content-type') || '').includes('json');
+  if ([502, 503, 504].includes(res.status) && !isJson && base && !isLanUrl(base)) {
+    const err = new Error('VYRO online is waking up. This can take up to a minute.');
+    err.code = 'SERVER_WAKING';
+    err.status = res.status;
+    throw err;
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     let msg = data.error;
@@ -355,6 +392,15 @@ export async function api(path, options = {}) {
   return data;
 }
 
+// The live connection for messages, typing and calls. Phones lose it all the
+// time: switching between Wi-Fi and mobile data, going into a tunnel, or the
+// app sitting in the background. Often nothing tells the app the old
+// connection is dead, so it checks every 20 seconds and reconnects as soon as
+// the phone has a network again or the app comes back to the front.
+const HEARTBEAT_MS = 15000;
+const SILENCE_LIMIT_MS = 35000;
+const OPEN_TIMEOUT_MS = 15000;
+
 export class VyroWsClient {
   constructor(onEvent, onStatus) {
     this.onEvent = onEvent;
@@ -363,6 +409,15 @@ export class VyroWsClient {
     this.closedManually = false;
     this.reconnectMs = 1000;
     this.pingTimer = null;
+    this.reconnectTimer = null;
+    this.openTimer = null;
+    this.probeTimer = null;
+    this.lastHeard = 0;
+    this.listening = false;
+    this.onNetwork = () => this.checkNow();
+    this.onVisible = () => {
+      if (document.visibilityState === 'visible') this.checkNow();
+    };
   }
 
   connect() {
@@ -371,6 +426,10 @@ export class VyroWsClient {
     const base = getServerUrl();
     if (apkMode && !base) return;
     this.closedManually = false;
+    this.listen();
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    this.drop();
 
     let wsUrl;
     if (base) {
@@ -380,47 +439,120 @@ export class VyroWsClient {
       wsUrl = `${proto}//${location.host}/ws?token=${encodeURIComponent(token)}`;
     }
 
+    let ws;
     try {
-      this.ws = new WebSocket(wsUrl);
+      ws = new WebSocket(wsUrl);
     } catch {
       this.scheduleReconnect();
       return;
     }
+    this.ws = ws;
+    this.lastHeard = Date.now();
 
-    this.ws.onopen = () => {
+    // A connection that never opens (no signal, or the server is still waking) is tried again.
+    clearTimeout(this.openTimer);
+    this.openTimer = setTimeout(() => {
+      if (this.ws === ws && ws.readyState !== WebSocket.OPEN) {
+        try { ws.close(); } catch {}
+      }
+    }, OPEN_TIMEOUT_MS);
+
+    ws.onopen = () => {
+      if (this.ws !== ws) return;
+      clearTimeout(this.openTimer);
       this.reconnectMs = 1000;
+      this.lastHeard = Date.now();
       this.onStatus?.(true);
       clearInterval(this.pingTimer);
-      this.pingTimer = setInterval(() => {
-        this.send('ping', {});
-      }, 25000);
+      this.pingTimer = setInterval(() => this.heartbeat(), HEARTBEAT_MS);
     };
 
-    this.ws.onmessage = (evt) => {
+    ws.onmessage = (evt) => {
+      if (this.ws !== ws) return;
+      this.lastHeard = Date.now();
       try {
         const msg = JSON.parse(evt.data);
+        if (msg.event === 'pong') return;
         this.onEvent?.(msg.event, msg.data);
       } catch {}
     };
 
-    this.ws.onclose = () => {
+    ws.onclose = () => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      clearTimeout(this.openTimer);
       clearInterval(this.pingTimer);
       this.onStatus?.(false);
-      if (!this.closedManually && getToken()) {
-        this.scheduleReconnect();
-      }
+      if (!this.closedManually && getToken()) this.scheduleReconnect();
     };
 
-    this.ws.onerror = () => {
-      this.ws?.close();
+    ws.onerror = () => {
+      try { ws.close(); } catch {}
     };
   }
 
+  // Close the current connection without it trying to reconnect by itself.
+  drop() {
+    const old = this.ws;
+    this.ws = null;
+    clearTimeout(this.openTimer);
+    clearTimeout(this.probeTimer);
+    clearInterval(this.pingTimer);
+    if (!old) return;
+    old.onopen = old.onmessage = old.onclose = old.onerror = null;
+    try { old.close(); } catch {}
+    return true;
+  }
+
+  heartbeat() {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (Date.now() - this.lastHeard > SILENCE_LIMIT_MS) {
+      this.reconnectNow();
+      return;
+    }
+    this.send('ping', {});
+  }
+
+  reconnectNow() {
+    if (this.closedManually || !getToken()) return;
+    if (this.drop()) this.onStatus?.(false);
+    this.reconnectMs = 1000;
+    this.connect();
+  }
+
+  // Back on a network, or back in the app: make sure the connection still works.
+  checkNow() {
+    if (this.closedManually || !getToken()) return;
+    if (navigator.onLine === false) return;
+    const ws = this.ws;
+    if (!ws || ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED) {
+      this.reconnectNow();
+      return;
+    }
+    if (ws.readyState !== WebSocket.OPEN) return;
+    const asked = Date.now();
+    this.send('ping', {});
+    clearTimeout(this.probeTimer);
+    this.probeTimer = setTimeout(() => {
+      if (this.ws === ws && this.lastHeard < asked) this.reconnectNow();
+    }, 6000);
+  }
+
   scheduleReconnect() {
-    setTimeout(() => {
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
       if (!this.closedManually && getToken()) this.connect();
     }, this.reconnectMs);
     this.reconnectMs = Math.min(8000, this.reconnectMs * 1.5);
+  }
+
+  listen() {
+    if (this.listening) return;
+    this.listening = true;
+    window.addEventListener('online', this.onNetwork);
+    document.addEventListener('visibilitychange', this.onVisible);
+    navigator.connection?.addEventListener?.('change', this.onNetwork);
   }
 
   send(event, data = {}) {
@@ -431,8 +563,14 @@ export class VyroWsClient {
 
   disconnect() {
     this.closedManually = true;
-    clearInterval(this.pingTimer);
-    this.ws?.close();
-    this.ws = null;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    this.drop();
+    if (this.listening) {
+      window.removeEventListener('online', this.onNetwork);
+      document.removeEventListener('visibilitychange', this.onVisible);
+      navigator.connection?.removeEventListener?.('change', this.onNetwork);
+      this.listening = false;
+    }
   }
 }
